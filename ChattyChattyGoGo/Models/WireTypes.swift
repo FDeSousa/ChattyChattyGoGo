@@ -123,6 +123,10 @@ enum StreamEvent: Sendable {
     case reasoning(String)
     case usage(TokenUsage)
     case toolCalls([FunctionToolCall], usage: TokenUsage? = nil)
+    /// A provider-side failure reported inside an otherwise successful HTTP
+    /// stream (blocked prompt, `response.failed`, Anthropic `error`, …).
+    /// The transport layer turns this into a thrown `APIError`.
+    case failure(String)
 }
 
 /// Everything needed to perform one completion.
@@ -378,7 +382,12 @@ enum APIError: LocalizedError, Sendable {
                 lowered.contains("thinking") ||
                 lowered.contains("stream_options") ||
                 lowered.contains("unknown field") ||
-                lowered.contains("unrecognized")
+                lowered.contains("unrecognized") ||
+                // A gateway that rejects the `tools` parameter entirely: the
+                // caller retries once with tools omitted.
+                lowered.contains("tool") ||
+                lowered.contains("function_call") ||
+                lowered.contains("functioncalling")
         }
         return false
     }

@@ -74,20 +74,26 @@ final class AllowanceTests: XCTestCase {
         return message
     }
 
+    /// Fixed reference date (the 15th) so the window/boundary fixtures
+    /// below do not depend on which day of the month the suite happens to run.
+    private var fixedNow: Date {
+        Calendar.current.date(from: DateComponents(year: 2026, month: 11, day: 15, hour: 12))!
+    }
+
     private var startOfThisMonth: Date {
         let calendar = Calendar.current
-        return calendar.date(from: calendar.dateComponents([.year, .month], from: .now))!
+        return calendar.date(from: calendar.dateComponents([.year, .month], from: fixedNow))!
     }
 
     func testWindowsSplitByAge() {
-        let now = Date.now
+        let now = fixedNow
         let messages = [
             answer(modelID: "kimi-k3", cost: 0.10, at: now.addingTimeInterval(-600)),   // rolling, week, month
             answer(modelID: "kimi-k3", cost: 0.20, at: now.addingTimeInterval(-48 * 3600)), // week, month
             answer(modelID: "kimi-k3", cost: 0.40, at: startOfThisMonth.addingTimeInterval(3600)) // month only
         ]
 
-        let allowance = try? XCTUnwrap(AllowanceTracker.allowances(from: messages).first)
+        let allowance = try? XCTUnwrap(AllowanceTracker.allowances(from: messages, now: now).first)
         XCTAssertEqual(allowance?.modelID, "kimi-k3")
         XCTAssertEqual(allowance?.rolling5h ?? 0, 0.10, accuracy: 0.0001)
         XCTAssertEqual(allowance?.weekly ?? 0, 0.30, accuracy: 0.0001)
@@ -98,7 +104,7 @@ final class AllowanceTests: XCTestCase {
         let lastMonth = startOfThisMonth.addingTimeInterval(-24 * 3600)
         let message = answer(modelID: "kimi-k3", cost: 0.50, at: lastMonth)
 
-        let allowance = try? XCTUnwrap(AllowanceTracker.allowances(from: [message]).first)
+        let allowance = try? XCTUnwrap(AllowanceTracker.allowances(from: [message], now: fixedNow).first)
         XCTAssertEqual(allowance?.monthly ?? 0, 0, accuracy: 0.0001)
         XCTAssertEqual(allowance?.weekly ?? 0, 0, accuracy: 0.0001)
     }

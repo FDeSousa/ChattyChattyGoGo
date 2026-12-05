@@ -310,7 +310,7 @@ struct SettingsView: View {
         } header: {
             Text("Data")
         } footer: {
-            Text("Chats live only on this device. Export regularly if you want a copy, and import the file to restore it.")
+            Text("Chats live only on this device. Export regularly if you want a copy, and import the file to restore it. Exports are plain, unencrypted JSON and do not include attachments (images or documents), usage, or failure details.")
         }
     }
 

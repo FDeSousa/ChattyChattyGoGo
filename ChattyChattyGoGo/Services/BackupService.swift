@@ -117,7 +117,9 @@ enum BackupService {
             for conversation in try context.fetch(FetchDescriptor<Conversation>()) {
                 context.delete(conversation)
             }
-            try context.save()
+            // No save here: deletions and insertions commit together at the
+            // single save below, so a crash mid-import cannot leave the user
+            // with neither the old nor the new library.
         }
 
         for chat in payload.chats {

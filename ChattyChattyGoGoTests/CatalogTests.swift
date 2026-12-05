@@ -169,4 +169,28 @@ final class MarkdownParserTests: XCTestCase {
         }
         XCTAssertEqual(tables.count, 1)
     }
+
+    func testTableImmediatelyBeforeCodeFenceKeepsOrderAndRows() {
+        let text = """
+        | A | B |
+        |---|---|
+        | 1 | 2 |
+        ```swift
+        let x = 1
+        ```
+        """
+        let blocks = MarkdownParser.blocks(from: text)
+        XCTAssertEqual(blocks.count, 2)
+        guard case .table(let rows) = blocks[0].kind else { return XCTFail("expected table first, got \(blocks.map(\.kind))") }
+        XCTAssertEqual(rows, [["A", "B"], ["1", "2"]])
+        guard case .code(let code, let language) = blocks[1].kind else { return XCTFail("expected code block second") }
+        XCTAssertEqual(code, "let x = 1")
+        XCTAssertEqual(language, "swift")
+    }
+
+    func testCapabilityInvariants() {
+        for model in ModelCatalog.all where model.supportsTools {
+            XCTAssertNotEqual(model.family, .anthropic, "\(model.id) advertises tools on the Anthropic family, which the chat path does not encode")
+        }
+    }
 }

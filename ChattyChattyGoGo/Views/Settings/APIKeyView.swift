@@ -55,6 +55,14 @@ struct APIKeyView: View {
                     }
                     .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
+                    if KeychainService.read() != nil {
+                        Button(role: .destructive) {
+                            removeKey()
+                        } label: {
+                            Label("Remove API key", systemImage: "trash")
+                        }
+                    }
+
                     Button {
                         testConnection()
                     } label: {
@@ -90,18 +98,31 @@ struct APIKeyView: View {
         }
     }
 
-    private func save() {
+    @discardableResult
+    private func save() -> Bool {
         do {
             try KeychainService.save(key)
             appState.refresh()
             status = .success("Key saved to the keychain.")
+            return true
         } catch {
             status = .failure(error.localizedDescription)
+            return false
         }
     }
 
+    private func removeKey() {
+        KeychainService.delete()
+        key = ""
+        modelCount = nil
+        appState.refresh()
+        status = .success("Saved API key removed.")
+    }
+
     private func testConnection() {
-        save()
+        // A failed save must not fall through to testing the previously
+        // stored key and reporting its result as the new key's.
+        guard save() else { return }
         status = .working
         let key = KeychainService.read() ?? ""
         Task {

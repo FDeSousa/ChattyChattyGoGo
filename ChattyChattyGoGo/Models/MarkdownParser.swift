@@ -81,6 +81,12 @@ enum MarkdownParser {
                 if inCode {
                     flushCode()
                 } else {
+                    // A table directly followed by a fence belongs before the
+                    // code block; flush it first so order (and rows) survive.
+                    if inTable {
+                        flushTable()
+                        inTable = false
+                    }
                     flushProse()
                     let raw = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
                     language = raw.isEmpty ? nil : raw
@@ -103,10 +109,14 @@ enum MarkdownParser {
             }
         }
 
+        // Flush in document order: a pending table precedes any open code
+        // block or trailing prose.
+        if inTable {
+            flushTable()
+            inTable = false
+        }
         if inCode {
             flushCode()
-        } else if inTable {
-            flushTable()
         } else {
             flushProse()
         }

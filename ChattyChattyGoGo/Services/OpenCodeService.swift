@@ -174,6 +174,11 @@ struct OpenCodeService: @unchecked Sendable {
             attempts.append(BodyOptions(includeReasoning: false, includeStreamOptions: true))
         }
         attempts.append(BodyOptions(includeReasoning: false, includeStreamOptions: false))
+        // Last resort for a gateway that rejects the `tools` parameter itself:
+        // retrying the whole chat without tools beats failing the turn.
+        if !request.tools.isEmpty {
+            attempts.append(BodyOptions(includeReasoning: false, includeStreamOptions: false, includeTools: false))
+        }
 
         var lastError: Error = APIError.failed("The request could not be completed.")
         var producedContent = false
@@ -227,8 +232,15 @@ struct OpenCodeService: @unchecked Sendable {
         var produced = false
         for try await line in bytes.lines {
             try Task.checkCancellation()
-            if let event = parser.consume(line: line) {
-                if case .content = event { produced = true }
+            for event in parser.consume(line: line) {
+                switch event {
+                case .failure(let message):
+                    throw APIError.failed(message)
+                case .content:
+                    produced = true
+                default:
+                    break
+                }
                 continuation.yield(event)
             }
             if parser.isFinished { break }
@@ -259,6 +271,7 @@ struct OpenCodeService: @unchecked Sendable {
     private struct BodyOptions {
         var includeReasoning: Bool
         var includeStreamOptions: Bool
+        var includeTools: Bool = true
     }
 
     private func makeURLRequest(
@@ -399,7 +412,7 @@ struct OpenCodeService: @unchecked Sendable {
         if let temperature = request.temperature {
             body["temperature"] = .double(temperature)
         }
-        if !request.tools.isEmpty {
+        if options.includeTools, !request.tools.isEmpty {
             body["tools"] = .array(request.tools.map { tool in
                 .object([
                     "type": .string("function"),
@@ -563,7 +576,7 @@ struct OpenCodeService: @unchecked Sendable {
         if let temperature = request.temperature {
             body["temperature"] = .double(temperature)
         }
-        if !request.tools.isEmpty {
+        if options.includeTools, !request.tools.isEmpty {
             body["tools"] = .array(request.tools.map { tool in
                 .object([
                     "type": .string("function"),
@@ -713,7 +726,7 @@ struct OpenCodeService: @unchecked Sendable {
         if !generationConfig.isEmpty {
             body["generationConfig"] = .object(generationConfig)
         }
-        if !request.tools.isEmpty {
+        if options.includeTools, !request.tools.isEmpty {
             body["tools"] = .array([.object([
                 "functionDeclarations": .array(request.tools.map { tool in
                     .object([

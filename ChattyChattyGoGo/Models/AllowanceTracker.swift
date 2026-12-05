@@ -36,8 +36,7 @@ struct ModelAllowance: Sendable, Identifiable, Hashable {
 
 enum AllowanceTracker {
     /// The models this app has used, with their usage per window.
-    static func allowances(from messages: [Message]) -> [ModelAllowance] {
-        let now = Date.now
+    static func allowances(from messages: [Message], now: Date = .now) -> [ModelAllowance] {
         var buckets: [String: (rolling: Double, week: Double, month: Double)] = [:]
 
         for message in messages {

@@ -330,9 +330,24 @@ enum AppToolRegistry {
                 "chat": .string(message.conversation?.displayTitle ?? "Chat"),
                 "role": .string(message.role.rawValue),
                 "date": .string(isoString(message.createdAt)),
-                "excerpt": .string(String(message.content.prefix(800)))
+                "excerpt": .string(excerpt(message.content, around: query))
             ])
         })
+    }
+
+    /// A window of text around the first match, so long messages surface the
+    /// passage that matched instead of their opening lines.
+    private static func excerpt(_ content: String, around query: String) -> String {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty, let range = content.lowercased().range(of: needle) else {
+            return String(content.prefix(800))
+        }
+        let lowerBound = content.index(range.lowerBound, offsetBy: -240, limitedBy: content.startIndex) ?? content.startIndex
+        let upperBound = content.index(range.upperBound, offsetBy: 560, limitedBy: content.endIndex) ?? content.endIndex
+        let window = String(content[lowerBound..<upperBound])
+        let leading = lowerBound > content.startIndex ? "…" : ""
+        let trailing = upperBound < content.endIndex ? "…" : ""
+        return leading + window + trailing
     }
 
     private static func recognizeImage(_ args: [String: JSONValue], attachments: [Attachment]) async throws -> JSONValue {
@@ -351,20 +366,83 @@ enum AppToolRegistry {
     }
 
     private static func readURL(_ raw: String) async throws -> JSONValue {
-        guard let url = URL(string: raw), url.scheme == "https", let host = url.host,
-              !host.localizedCaseInsensitiveContains("localhost"), !host.hasSuffix(".local"),
-              !host.contains(":"), Int(host.split(separator: ".").first ?? "") == nil else { throw ToolError.invalidURL }
+        guard let url = URL(string: raw), isPublicHTTPSURL(url) else { throw ToolError.invalidURL }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.setValue("text/html,text/plain;q=0.9", forHTTPHeaderField: "Accept")
         request.setValue("ChattyChattyGoGo/1.0", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
+
+        // Ephemeral session whose delegate revalidates every redirect target:
+        // a public URL must not bounce the fetch onto a private or non-HTTPS
+        // address the initial checks never saw.
+        let session = URLSession(configuration: .ephemeral, delegate: RedirectValidator(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw ToolError.httpStatus((response as? HTTPURLResponse)?.statusCode ?? 0)
         }
-        guard data.count <= 2_000_000, let html = String(data: data, encoding: .utf8) else { throw ToolError.pageTooLarge }
+        // Stream with a hard cap: abort as soon as the body grows past the
+        // limit instead of downloading all of it first.
+        var data = Data()
+        data.reserveCapacity(64 * 1024)
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count > 2_000_000 { throw ToolError.pageTooLarge }
+        }
+        guard let html = String(data: data, encoding: .utf8) else { throw ToolError.pageTooLarge }
         let text = extractPageText(html)
-        return .object(["url": .string(url.absoluteString), "text": .string(String(text.prefix(16_000)))])
+        let finalURL = response.url?.absoluteString ?? url.absoluteString
+        return .object(["url": .string(finalURL), "text": .string(String(text.prefix(16_000)))])
+    }
+
+    /// Revalidates redirect targets with the same rules as the initial URL.
+    private final class RedirectValidator: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let url = request.url, AppToolRegistry.isPublicHTTPSURL(url) else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+    }
+
+    /// HTTPS only, and never a name/address that clearly points at this
+    /// device or the local network. IP literals get full private-range
+    /// checks; DNS names are additionally rechecked on every redirect.
+    nonisolated static func isPublicHTTPSURL(_ url: URL) -> Bool {
+        guard url.scheme == "https", let host = url.host, !host.isEmpty else { return false }
+        let lowered = host.lowercased()
+        if lowered.contains("localhost") || lowered.contains(":") { return false }
+        if lowered.hasSuffix(".local") || lowered.hasSuffix(".internal") || lowered.hasSuffix(".home") { return false }
+        let labels = host.split(separator: ".")
+        let numbers = labels.compactMap { Int($0) }
+        if labels.count == 4, numbers.count == 4 {
+            guard numbers.allSatisfy({ (0...255).contains($0) }) else { return false }
+            return !isPrivateIPv4(numbers)
+        }
+        // All-numeric dotted hosts are malformed IP attempts, not names.
+        if labels.count > 1, labels.allSatisfy({ Int($0) != nil }) { return false }
+        // A bare numeric first label ("123.example.com") is how raw IPs are
+        // often disguised; the previous guard rejected these too.
+        if Int(labels.first ?? "") != nil, labels.count > 1, Int(labels.last ?? "") != nil { return false }
+        return true
+    }
+
+    private nonisolated static func isPrivateIPv4(_ o: [Int]) -> Bool {
+        switch o[0] {
+        case 0, 10, 127: return true
+        case 169: return o[1] == 254
+        case 172: return (16...31).contains(o[1])
+        case 192: return o[1] == 168
+        case 100: return (64...127).contains(o[1])
+        default: return o[0] >= 224
+        }
     }
 
     private static func extractPageText(_ html: String) -> String {
@@ -381,6 +459,7 @@ enum AppToolRegistry {
     }
 
     private static func calendarEvents(from start: Date, to end: Date) async throws -> JSONValue {
+        guard end > start else { throw ToolError.invalidArguments }
         let store = EKEventStore()
         guard try await store.requestFullAccessToEvents() else { throw ToolError.permissionDenied("calendar") }
         let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)

@@ -59,9 +59,15 @@ enum KeychainService {
     static func read() -> String? {
         if let value = read(service: service) { return value }
         // Migrate a key stored under the previous (pre-rename) bundle id.
+        // The legacy entry is deleted only once the new one is safely saved;
+        // a failed migration keeps the old copy rather than losing the key.
         if let value = read(service: legacyService) {
-            try? save(value)
-            delete(service: legacyService)
+            do {
+                try save(value)
+                delete(service: legacyService)
+            } catch {
+                // Keep the legacy entry; the value is still returned below.
+            }
             return value
         }
         return nil
@@ -91,11 +97,7 @@ enum KeychainService {
     }
 
     static func delete() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(query as CFDictionary)
+        delete(service: service)
+        delete(service: legacyService)
     }
 }

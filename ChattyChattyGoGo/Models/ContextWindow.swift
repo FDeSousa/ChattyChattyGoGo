@@ -51,16 +51,17 @@ enum ContextWindow {
     static func fit(
         _ messages: [WireMessage],
         systemPrompt: String?,
-        modelID: String
+        modelID: String,
+        additionalTokens: Int = 0
     ) -> Result {
         let budget = max(1_000, ModelCatalog.contextLimit(for: modelID) - outputReserve)
-        var used = ModelInfo.estimateTokens(in: systemPrompt ?? "")
+        var used = ModelInfo.estimateTokens(in: systemPrompt ?? "") + max(0, additionalTokens)
 
         var kept: [WireMessage] = []
         var index = messages.count - 1
         while index >= 0 {
             let message = messages[index]
-            let cost = ModelInfo.estimateTokens(in: message.content) + 8
+            let cost = estimate(message) + 8
             if used + cost > budget, kept.count >= minimumKeptMessages {
                 break
             }
@@ -75,5 +76,25 @@ enum ContextWindow {
             trimmed: index + 1,
             estimatedTokens: used
         )
+    }
+
+    /// Rough token cost of one wire message: its text, tool-call payloads, and
+    /// attachments (extracted document text, or base64 media at ~4 chars/token).
+    private static func estimate(_ message: WireMessage) -> Int {
+        var characters = message.content.count
+        characters += message.toolCallID?.count ?? 0
+        characters += message.toolName?.count ?? 0
+        for call in message.toolCalls {
+            characters += call.name.count + call.arguments.count
+        }
+        for attachment in message.attachments {
+            switch attachment {
+            case .document(let text):
+                characters += text.count
+            case .image(_, let base64), .video(_, let base64), .audio(_, let base64):
+                characters += base64.count
+            }
+        }
+        return Int((Double(characters) / 4).rounded(.up))
     }
 }

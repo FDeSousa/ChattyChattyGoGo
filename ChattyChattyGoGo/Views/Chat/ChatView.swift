@@ -53,12 +53,14 @@ struct ChatView: View {
             .onPreferenceChange(BottomOffsetKey.self) { bottomOffset = $0 }
             .onPreferenceChange(ViewportHeightKey.self) { viewportHeight = $0 }
             .onChange(of: streamSignature) { _, _ in
-                if viewModel.isStreaming || isAtBottom {
+                // Follow the stream only when the user is already at the
+                // bottom; never yank them away from what they are reading.
+                if isAtBottom {
                     scrollToBottom(proxy, animated: false)
                 }
             }
             .onChange(of: messages.count) { _, _ in
-                if viewModel.isStreaming || isAtBottom {
+                if isAtBottom {
                     scrollToBottom(proxy, animated: true)
                 }
             }
@@ -111,6 +113,7 @@ struct ChatView: View {
                     } label: {
                         Label("Delete chat", systemImage: "trash")
                     }
+                    .disabled(viewModel.isStreaming)
                 } label: {
                     Label("More", systemImage: "ellipsis.circle")
                 }
@@ -167,10 +170,14 @@ struct ChatView: View {
                     model: viewModel.model,
                     isStreaming: viewModel.isStreaming,
                     onSend: {
-                        viewModel.send(attachments: pendingAttachments)
-                        pendingAttachments = []
-                        attachmentError = nil
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        // Only clear attachments when the send was accepted;
+                        // a blocked send (streaming / disabled model) keeps
+                        // them so nothing is silently discarded.
+                        if viewModel.send(attachments: pendingAttachments) {
+                            pendingAttachments = []
+                            attachmentError = nil
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
                     },
                     onStop: {
                         viewModel.stop()
@@ -245,6 +252,9 @@ struct ChatView: View {
         .task {
             viewModel.configure(conversation: conversation, context: modelContext, appState: appState)
         }
+        .onDisappear {
+            viewModel.handleDisappear()
+        }
     }
 
     // MARK: - Pieces
@@ -274,7 +284,9 @@ struct ChatView: View {
                         onCopy: {
                             Clipboard.copy(message.content)
                         },
-                        onRegenerate: message.role == .assistant && !viewModel.isStreaming ? { viewModel.regenerate() } : nil,
+                        onRegenerate: message.role == .assistant
+                            && message.id == messages.last(where: { $0.role == .assistant })?.id
+                            && !viewModel.isStreaming ? { viewModel.regenerate() } : nil,
                         onDelete: {
                             viewModel.deleteMessage(message)
                         },
@@ -417,7 +429,7 @@ struct ChatView: View {
         for attachment in pendingAttachments {
             switch attachment.kind {
             case .image where !model.supportsImages:
-                return "\(model.displayName) may not understand images. The text is still sent."
+                return "\(model.displayName) does not accept images. It will not be sent — remove it or switch models."
             case .video where !model.supportsVideo:
                 return "\(model.displayName) does not accept video. It will not be sent — remove it or switch models."
             case .audio where !model.supportsAudio:

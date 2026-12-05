@@ -4,6 +4,12 @@ import Foundation
 ///
 /// The gateway exposes four provider dialects; each one frames its deltas and its token
 /// usage differently, so the parser is aware of which family the stream belongs to.
+///
+/// One chunk can carry several payloads at once (text *and* usage, reasoning *and* a
+/// finished tool call), so `consume(line:)` returns every event that chunk produced.
+/// Providers can also report failures inside an HTTP 200 stream (`response.failed`,
+/// Anthropic `error`, a blocked Gemini prompt); those arrive as `.failure` events so
+/// the caller can surface them as errors instead of an empty "successful" answer.
 struct SSEParser {
     private struct PartialFunctionCall {
         var id = ""
@@ -21,16 +27,15 @@ struct SSEParser {
         self.family = family
     }
 
-    /// Feed one raw line of the event stream. Returns an event when the line carried
-    /// new text or token counts.
-    mutating func consume(line: String) -> StreamEvent? {
+    /// Feed one raw line of the event stream. Returns every event the line carried.
+    mutating func consume(line: String) -> [StreamEvent] {
         if line.isEmpty {
             eventName = nil
-            return nil
+            return []
         }
-        if line.hasPrefix(":") { return nil } // comment / keep-alive
+        if line.hasPrefix(":") { return [] } // comment / keep-alive
 
-        guard let separator = line.firstIndex(of: ":") else { return nil }
+        guard let separator = line.firstIndex(of: ":") else { return [] }
         let field = String(line[line.startIndex..<separator])
         var value = String(line[line.index(after: separator)...])
         if value.hasPrefix(" ") { value.removeFirst() }
@@ -38,52 +43,54 @@ struct SSEParser {
         switch field {
         case "event":
             eventName = value
-            return nil
+            return []
         case "data":
             return handle(data: value)
         default:
-            return nil
+            return []
         }
     }
 
-    private mutating func handle(data payload: String) -> StreamEvent? {
+    private mutating func handle(data payload: String) -> [StreamEvent] {
         let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return nil }
+        if trimmed.isEmpty { return [] }
         if trimmed == "[DONE]" {
             isFinished = true
             let calls = openAIToolCallsEmitted ? [] : finalizedOpenAIToolCalls()
-            if !calls.isEmpty { return .toolCalls(calls) }
-            return nil
+            if !calls.isEmpty { return [.toolCalls(calls)] }
+            return []
         }
-        guard let data = trimmed.data(using: .utf8) else { return nil }
+        guard let data = trimmed.data(using: .utf8) else { return [] }
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
+            return []
         }
 
         switch family {
         case .openAIChat:
-            return openAIChatEvent(object)
+            return openAIChatEvents(object)
         case .openAIResponses:
-            return openAIResponsesEvent(object)
+            return openAIResponsesEvents(object)
         case .anthropic:
-            return anthropicEvent(object)
+            return anthropicEvents(object)
         case .google:
-            return googleEvent(object)
+            return googleEvents(object)
         case .systemOne:
             // Jev never streams; the chat path never reaches this parser.
-            return nil
+            return []
         }
     }
 
     // MARK: - OpenAI chat completions
 
-    private mutating func openAIChatEvent(_ object: [String: Any]) -> StreamEvent? {
-        // The usage block arrives in its own chunk, with no choices.
+    private mutating func openAIChatEvents(_ object: [String: Any]) -> [StreamEvent] {
+        var events: [StreamEvent] = []
+        // The usage block usually arrives in its own chunk, with no choices,
+        // but a chunk can carry both, so collect instead of returning early.
         if let usage = openAIUsage(object["usage"] as? [String: Any]) {
-            return .usage(usage)
+            events.append(.usage(usage))
         }
         guard let choices = object["choices"] as? [[String: Any]], let choice = choices.first else {
-            return nil
+            return events
         }
         if let delta = choice["delta"] as? [String: Any],
            let toolDeltas = delta["tool_calls"] as? [[String: Any]] {
@@ -98,25 +105,26 @@ struct SSEParser {
                 openAIToolCalls[index] = partial
             }
         }
+        if let delta = choice["delta"] as? [String: Any] {
+            if let reasoning = delta["reasoning_content"] as? String, !reasoning.isEmpty {
+                events.append(.reasoning(reasoning))
+            }
+            if let text = delta["content"] as? String, !text.isEmpty {
+                events.append(.content(text))
+            }
+            if let parts = delta["content"] as? [[String: Any]] {
+                let text = parts.compactMap { $0["text"] as? String }.joined()
+                if !text.isEmpty { events.append(.content(text)) }
+            }
+        }
         if (choice["finish_reason"] as? String) == "tool_calls" {
             let calls = finalizedOpenAIToolCalls()
             if !calls.isEmpty {
                 openAIToolCallsEmitted = true
-                return .toolCalls(calls)
+                events.append(.toolCalls(calls))
             }
         }
-        guard let delta = choice["delta"] as? [String: Any] else { return nil }
-        if let reasoning = delta["reasoning_content"] as? String, !reasoning.isEmpty {
-            return .reasoning(reasoning)
-        }
-        if let text = delta["content"] as? String, !text.isEmpty {
-            return .content(text)
-        }
-        if let parts = delta["content"] as? [[String: Any]] {
-            let text = parts.compactMap { $0["text"] as? String }.joined()
-            if !text.isEmpty { return .content(text) }
-        }
-        return nil
+        return events
     }
 
     private func finalizedOpenAIToolCalls() -> [FunctionToolCall] {
@@ -140,16 +148,16 @@ struct SSEParser {
 
     // MARK: - OpenAI responses
 
-    private mutating func openAIResponsesEvent(_ object: [String: Any]) -> StreamEvent? {
+    private mutating func openAIResponsesEvents(_ object: [String: Any]) -> [StreamEvent] {
         let type = object["type"] as? String ?? eventName ?? ""
         switch type {
         case "response.output_text.delta":
             let text = object["delta"] as? String ?? ""
-            return text.isEmpty ? nil : .content(text)
+            return text.isEmpty ? [] : [.content(text)]
         case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
             let text = object["delta"] as? String ?? ""
-            return text.isEmpty ? nil : .reasoning(text)
-        case "response.completed", "response.incomplete", "response.failed":
+            return text.isEmpty ? [] : [.reasoning(text)]
+        case "response.completed":
             isFinished = true
             let response = object["response"] as? [String: Any] ?? [:]
             let output = response["output"] as? [[String: Any]] ?? []
@@ -169,54 +177,77 @@ struct SSEParser {
                 let cached = (usage["input_tokens_details"] as? [String: Any])?["cached_tokens"] as? NSNumber
                 usageResult = TokenUsage(inputTokens: input, outputTokens: output, cachedInputTokens: cached?.intValue ?? 0)
             }
-            if !calls.isEmpty { return .toolCalls(calls, usage: usageResult) }
-            if let usageResult { return .usage(usageResult) }
-            return nil
+            if !calls.isEmpty { return [.toolCalls(calls, usage: usageResult)] }
+            if let usageResult { return [.usage(usageResult)] }
+            return []
+        case "response.failed":
+            isFinished = true
+            let response = object["response"] as? [String: Any] ?? [:]
+            let error = response["error"] as? [String: Any] ?? object["error"] as? [String: Any] ?? [:]
+            let message = (error["message"] as? String)
+                ?? (error["code"] as? String)
+                ?? "The provider failed to complete this response."
+            return [.failure(message)]
+        case "response.incomplete":
+            isFinished = true
+            let response = object["response"] as? [String: Any] ?? [:]
+            let reason = (response["incomplete_details"] as? [String: Any])?["reason"] as? String
+            let suffix = reason.map { " (\($0))" } ?? ""
+            return [.failure("The provider stopped before finishing this response\(suffix).")]
         default:
-            // Be forgiving: some gateways stream the payload without an explicit type.
-            if let text = object["delta"] as? String, !text.isEmpty {
-                return .content(text)
+            // Whitelist content-bearing events: `response.function_call_arguments.delta`
+            // and friends must never leak into the chat text. Only a payload with no
+            // type at all (some gateways omit it) is treated as a text delta.
+            if type.isEmpty, let text = object["delta"] as? String, !text.isEmpty {
+                return [.content(text)]
             }
-            return nil
+            return []
         }
     }
 
     // MARK: - Anthropic messages
 
-    private mutating func anthropicEvent(_ object: [String: Any]) -> StreamEvent? {
+    private mutating func anthropicEvents(_ object: [String: Any]) -> [StreamEvent] {
         let type = object["type"] as? String ?? eventName ?? ""
         switch type {
         case "message_start":
             let usage = (object["message"] as? [String: Any])?["usage"] as? [String: Any]
             let input = (usage?["input_tokens"] as? NSNumber)?.intValue ?? 0
             let cached = (usage?["cache_read_input_tokens"] as? NSNumber)?.intValue ?? 0
-            return .usage(TokenUsage(inputTokens: input, outputTokens: 0, cachedInputTokens: cached))
+            return [.usage(TokenUsage(inputTokens: input, outputTokens: 0, cachedInputTokens: cached))]
         case "content_block_delta":
-            guard let delta = object["delta"] as? [String: Any] else { return nil }
+            guard let delta = object["delta"] as? [String: Any] else { return [] }
             let deltaType = delta["type"] as? String ?? ""
             if deltaType == "thinking_delta", let thinking = delta["thinking"] as? String, !thinking.isEmpty {
-                return .reasoning(thinking)
+                return [.reasoning(thinking)]
             }
-            if deltaType == "signature_delta" { return nil }
+            if deltaType == "signature_delta" { return [] }
             if let text = delta["text"] as? String, !text.isEmpty {
-                return .content(text)
+                return [.content(text)]
             }
-            return nil
+            return []
         case "message_delta":
             let usage = object["usage"] as? [String: Any]
             let output = (usage?["output_tokens"] as? NSNumber)?.intValue ?? 0
-            return .usage(TokenUsage(inputTokens: 0, outputTokens: output, cachedInputTokens: 0))
+            return [.usage(TokenUsage(inputTokens: 0, outputTokens: output, cachedInputTokens: 0))]
         case "message_stop":
             isFinished = true
-            return nil
+            return []
+        case "error":
+            isFinished = true
+            let error = object["error"] as? [String: Any] ?? [:]
+            let message = (error["message"] as? String)
+                ?? (error["type"] as? String)
+                ?? "The provider reported an error."
+            return [.failure(message)]
         default:
-            return nil
+            return []
         }
     }
 
     // MARK: - Google Gemini
 
-    private mutating func googleEvent(_ object: [String: Any]) -> StreamEvent? {
+    private mutating func googleEvents(_ object: [String: Any]) -> [StreamEvent] {
         var usageResult: TokenUsage?
         if let metadata = object["usageMetadata"] as? [String: Any] {
             let input = (metadata["promptTokenCount"] as? NSNumber)?.intValue ?? 0
@@ -224,11 +255,17 @@ struct SSEParser {
             let cached = (metadata["cachedContentTokenCount"] as? NSNumber)?.intValue ?? 0
             usageResult = TokenUsage(inputTokens: input, outputTokens: output, cachedInputTokens: cached)
         }
+        // A blocked prompt arrives with no candidates at all.
+        if let feedback = object["promptFeedback"] as? [String: Any],
+           let reason = feedback["blockReason"] as? String, !reason.isEmpty {
+            isFinished = true
+            return [.failure("The provider blocked this prompt (\(reason)).")]
+        }
         guard let candidates = object["candidates"] as? [[String: Any]],
               let first = candidates.first,
               let content = first["content"] as? [String: Any],
               let parts = content["parts"] as? [[String: Any]] else {
-            return usageResult.map(StreamEvent.usage)
+            return usageResult.map { [.usage($0)] } ?? []
         }
         var text = ""
         var thought = ""
@@ -252,13 +289,15 @@ struct SSEParser {
                 text += value
             }
         }
+        var events: [StreamEvent] = []
+        if !thought.isEmpty { events.append(.reasoning(thought)) }
+        if !text.isEmpty { events.append(.content(text)) }
         if !toolCalls.isEmpty {
             isFinished = true
-            return .toolCalls(toolCalls, usage: usageResult)
+            events.append(.toolCalls(toolCalls, usage: usageResult))
+        } else if let usageResult {
+            events.append(.usage(usageResult))
         }
-        if let usageResult { return .usage(usageResult) }
-        if !thought.isEmpty { return .reasoning(thought) }
-        if !text.isEmpty { return .content(text) }
-        return nil
+        return events
     }
 }
